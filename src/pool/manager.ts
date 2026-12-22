@@ -194,6 +194,7 @@ interface OperationDeadline {
 class OperationCancellation {
     public readonly signal: AbortSignal;
     readonly #controller = new AbortController();
+    readonly #deadline: OperationDeadline | undefined;
     readonly #runtime: RuntimeDependencies;
     readonly #sourcesByPriority: readonly AbortSignal[];
     readonly #timer: TimerHandle | null;
@@ -204,14 +205,22 @@ class OperationCancellation {
         deadline?: OperationDeadline,
     ) {
         this.#runtime = runtime;
+        this.#deadline = deadline;
         this.signal = this.#controller.signal;
         this.#sourcesByPriority = sourcesByPriority;
         for (const source of sourcesByPriority) {
             source.addEventListener("abort", this.#abortWithHighestPriorityReason, { once: true });
         }
         this.#timer = deadline === undefined ? null : runtime.setTimeout(() => {
-            this.#controller.abort(new OperationTimeoutError(deadline.chainId, deadline.timeoutMs));
+            this.#abortWithTimeout(deadline);
         }, Math.max(0, deadline.deadlineMs - runtime.monotonicNow()));
+    }
+
+    public throwIfAbortedOrExpired(): void {
+        if (this.#deadline !== undefined && this.#runtime.monotonicNow() >= this.#deadline.deadlineMs) {
+            this.#abortWithTimeout(this.#deadline);
+        }
+        this.signal.throwIfAborted();
     }
 
     public dispose(): void {
@@ -221,6 +230,10 @@ class OperationCancellation {
         for (const source of this.#sourcesByPriority) {
             source.removeEventListener("abort", this.#abortWithHighestPriorityReason);
         }
+    }
+
+    #abortWithTimeout(deadline: OperationDeadline): void {
+        this.#controller.abort(new OperationTimeoutError(deadline.chainId, deadline.timeoutMs));
     }
 
     readonly #abortWithHighestPriorityReason = (): void => {
@@ -401,7 +414,7 @@ export class RpcPoolManager {
                     signedTx,
                     hash,
                     operationOptions,
-                    deadlineMs,
+                    cancellation,
                     (failure) => { failures[index] = failure; },
                 ),
             );
@@ -488,7 +501,7 @@ export class RpcPoolManager {
                 network,
                 callback,
                 operationOptions,
-                deadlineMs,
+                cancellation,
                 mode,
             );
         } finally {
@@ -500,7 +513,7 @@ export class RpcPoolManager {
         network: NetworkState<ManagedEndpoint>,
         callback: (client: EndpointJsonRpcProvider) => Promise<Result>,
         options: OperationOptions,
-        deadlineMs: number,
+        cancellation: OperationCancellation,
         mode: ExecutionMode,
     ): Promise<Result> {
         let previousFailure: PreviousFailure | undefined;
@@ -518,12 +531,15 @@ export class RpcPoolManager {
             let callbackStarted = false;
             try {
                 const result = await runEndpointReservation(network, reservation, async () =>
-                    await endpoint.provider.runWithDeadline(deadlineMs, async () => {
+                    await endpoint.provider.runWithDeadline(deadlineEnforcedBySignalMs, async () => {
                         await endpoint.verifier.verify();
                         options.signal.throwIfAborted();
                         callbackStarted = true;
                         return await raceWithAbort(() => callback(endpoint.provider), options.signal);
-                    }, options.signal, () => isEndpointReservationCurrent(reservation)));
+                    }, options.signal, () => {
+                        cancellation.throwIfAbortedOrExpired();
+                        return isEndpointReservationCurrent(reservation);
+                    }));
                 this.#emitRecovery(reservation.requiresProbe, endpoint);
                 return result;
             } catch (error: unknown) {
@@ -731,14 +747,14 @@ export class RpcPoolManager {
         signedTx: string,
         hash: string,
         options: OperationOptions,
-        deadlineMs: number,
+        cancellation: OperationCancellation,
         reportFailure: (failure: RpcBroadcastFailure) => void,
     ): Promise<string> {
         const endpoint = reservation.endpoint;
         let sent = false;
         try {
             const result = await runEndpointReservation(network, reservation, async () =>
-                await endpoint.provider.runWithDeadline(deadlineMs, async () =>
+                await endpoint.provider.runWithDeadline(deadlineEnforcedBySignalMs, async () =>
                     await raceWithAbort(async () => {
                         await endpoint.verifier.verify();
                         options.signal.throwIfAborted();
@@ -766,7 +782,10 @@ export class RpcPoolManager {
                             throw new RpcEndpointDataError("RPC endpoint returned an invalid transaction hash");
                         }
                         return hash;
-                    }, options.signal), options.signal, () => isEndpointReservationCurrent(reservation)));
+                    }, options.signal), options.signal, () => {
+                        cancellation.throwIfAbortedOrExpired();
+                        return isEndpointReservationCurrent(reservation);
+                    }));
             this.#emitRecovery(reservation.requiresProbe, endpoint);
             return result;
         } catch (error: unknown) {

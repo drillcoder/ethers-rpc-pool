@@ -2124,6 +2124,108 @@ describe("broadcast deadlines and endpoint recovery", () => {
         await manager.close();
     });
 });
+describe("operation budget and request timeout", () => {
+    const operations = ["executeOnce", "executeWithRetry", "broadcastTransaction"] as const;
+
+    afterEach(() => {
+        vi.restoreAllMocks();
+        vi.unstubAllGlobals();
+        vi.useRealTimers();
+    });
+
+    function stubSilentEndpoint(): string[] {
+        const methods: string[] = [];
+        vi.stubGlobal("fetch", vi.fn((_url: string, init?: RequestInit) => {
+            const payload = broadcastPayload(init);
+            methods.push(payload.method);
+            if (payload.method === "eth_chainId") return Promise.resolve(broadcastResponse(payload));
+            return new Promise<Response>((_resolve, reject) => {
+                init?.signal?.addEventListener("abort", () => {
+                    reject(init.signal?.reason as Error);
+                }, { once: true });
+            });
+        }));
+        return methods;
+    }
+
+    function advanceClockWithoutTimers(milliseconds: number): void {
+        const now = performance.now.bind(performance);
+        vi.spyOn(performance, "now").mockImplementation(() => now() + milliseconds);
+    }
+
+    function startWithClockShift(
+        manager: RpcPoolManager,
+        method: typeof operations[number],
+        shiftMs: number,
+    ): Promise<unknown> {
+        if (method === "broadcastTransaction") {
+            const operation = manager.broadcastTransaction(1, broadcastTx);
+            advanceClockWithoutTimers(shiftMs);
+            return operation;
+        }
+        return manager[method](1, async (provider) => {
+            advanceClockWithoutTimers(shiftMs);
+            return await provider.getBlockNumber();
+        });
+    }
+
+    function endpointStatus(manager: RpcPoolManager): string | undefined {
+        return manager.getSnapshot().networks[0]?.endpoints[0]?.status;
+    }
+
+    it.each(operations)("%s does not treat its deadline as a request timeout under clock drift", async (method) => {
+        vi.useFakeTimers();
+        const methods = stubSilentEndpoint();
+        const manager = new RpcPoolManager({ ...config, requestTimeoutMs: 1_000 });
+        const rejection = expect(startWithClockShift(manager, method, 1))
+            .rejects.toEqual(new OperationTimeoutError(1, 100));
+        await vi.advanceTimersByTimeAsync(100);
+        await rejection;
+
+        expect(methods).toHaveLength(2);
+        expect(endpointStatus(manager)).toBe("available");
+        expect(manager.getSnapshot().totalActiveGroups).toBe(0);
+        expect(vi.getTimerCount()).toBe(0);
+        await manager.close();
+    });
+
+    it.each(operations)("%s sends nothing when the budget is spent before its timer fires", async (method) => {
+        vi.useFakeTimers();
+        const methods = stubSilentEndpoint();
+        const manager = new RpcPoolManager({ ...config, requestTimeoutMs: 1_000 });
+        const rejection = expect(startWithClockShift(manager, method, 100))
+            .rejects.toEqual(new OperationTimeoutError(1, 100));
+        await vi.advanceTimersByTimeAsync(0);
+        await rejection;
+
+        expect(methods).toEqual(["eth_chainId"]);
+        expect(endpointStatus(manager)).toBe("available");
+        expect(manager.getSnapshot().totalActiveGroups).toBe(0);
+        expect(vi.getTimerCount()).toBe(0);
+        await manager.close();
+    });
+
+    it.each(operations)("%s still cools the endpoint after a real request timeout", async (method) => {
+        vi.useFakeTimers();
+        stubSilentEndpoint();
+        const manager = new RpcPoolManager(config);
+        const operation = startWithClockShift(manager, method, 0).catch((error: unknown) => error);
+        await vi.advanceTimersByTimeAsync(50);
+
+        expect(endpointStatus(manager)).toBe("cooling-down");
+        expect(manager.getSnapshot().errorsByCategory).toEqual({ timeout: 1 });
+        await vi.advanceTimersByTimeAsync(50);
+        expect(await operation).toMatchObject({
+            name: {
+                broadcastTransaction: "RpcBroadcastError",
+                executeOnce: "RpcRequestTimeoutError",
+                executeWithRetry: "OperationTimeoutError",
+            }[method],
+        });
+        await manager.close();
+    });
+});
+
 describe("broadcast concurrency boundaries", () => {
     afterEach(() => {
         vi.restoreAllMocks();
