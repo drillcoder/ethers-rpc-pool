@@ -181,23 +181,42 @@ interface PreviousFailure {
 type OperationOptions = Omit<RpcExecutionOptions, "signal"> & { readonly signal: AbortSignal };
 type ExecutionMode = "once" | "retry";
 
-class OperationDeadline {
+class OperationCancellation {
     public readonly signal: AbortSignal;
     readonly #controller = new AbortController();
     readonly #runtime: RuntimeDependencies;
-    #timer!: TimerHandle;
+    readonly #sourcesByPriority: readonly AbortSignal[];
+    readonly #timer: TimerHandle;
 
-    public constructor(runtime: RuntimeDependencies, chainId: number, timeoutMs: number, deadlineMs: number) {
+    public constructor(
+        runtime: RuntimeDependencies,
+        chainId: number,
+        timeoutMs: number,
+        deadlineMs: number,
+        sourcesByPriority: readonly AbortSignal[],
+    ) {
         this.#runtime = runtime;
         this.signal = this.#controller.signal;
+        this.#sourcesByPriority = sourcesByPriority;
+        for (const source of sourcesByPriority) {
+            source.addEventListener("abort", this.#abortWithHighestPriorityReason, { once: true });
+        }
         this.#timer = runtime.setTimeout(() => {
             this.#controller.abort(new OperationTimeoutError(chainId, timeoutMs));
         }, Math.max(0, deadlineMs - runtime.monotonicNow()));
     }
 
-    public clear(): void {
+    public dispose(): void {
         this.#runtime.clearTimeout(this.#timer);
+        for (const source of this.#sourcesByPriority) {
+            source.removeEventListener("abort", this.#abortWithHighestPriorityReason);
+        }
     }
+
+    readonly #abortWithHighestPriorityReason = (): void => {
+        const abortedSource = this.#sourcesByPriority.find(({ aborted }) => aborted);
+        this.#controller.abort(abortedSource?.reason);
+    };
 }
 
 function assertOperationTimeout(timeoutMs: number): void {
@@ -322,8 +341,8 @@ export class RpcPoolManager {
             throw new TypeError("signedTx chain ID must match the requested network");
         }
         const deadlineMs = this.#runtime.monotonicNow() + timeoutMs;
-        const deadline = new OperationDeadline(this.#runtime, chainId, timeoutMs, deadlineMs);
-        const operationOptions = this.#operationOptions(options, deadline.signal);
+        const cancellation = this.#operationCancellation(options, chainId, timeoutMs, deadlineMs);
+        const operationOptions: OperationOptions = { ...options, signal: cancellation.signal };
         let launched = false;
         try {
             const reservations: EndpointReservation<ManagedEndpoint>[] = [];
@@ -350,7 +369,7 @@ export class RpcPoolManager {
                 (failure) => { failures[index] = failure; },
             ));
             launched = true;
-            void Promise.allSettled(branches).then(() => { deadline.clear(); });
+            void Promise.allSettled(branches).then(() => { cancellation.dispose(); });
             try {
                 return await raceWithAbort(() => Promise.any(branches), operationOptions.signal);
             } catch {
@@ -358,7 +377,7 @@ export class RpcPoolManager {
                 throw new RpcBroadcastError(chainId, hash, failures);
             }
         } finally {
-            if (!launched) deadline.clear();
+            if (!launched) cancellation.dispose();
         }
     }
 
@@ -424,8 +443,8 @@ export class RpcPoolManager {
         assertOperationTimeout(timeoutMs);
         options.signal?.throwIfAborted();
         const deadlineMs = this.#runtime.monotonicNow() + timeoutMs;
-        const deadline = new OperationDeadline(this.#runtime, chainId, timeoutMs, deadlineMs);
-        const operationOptions = this.#operationOptions(options, deadline.signal);
+        const cancellation = this.#operationCancellation(options, chainId, timeoutMs, deadlineMs);
+        const operationOptions: OperationOptions = { ...options, signal: cancellation.signal };
 
         try {
             return await this.#executeAttempts(
@@ -436,7 +455,7 @@ export class RpcPoolManager {
                 mode,
             );
         } finally {
-            deadline.clear();
+            cancellation.dispose();
         }
     }
 
@@ -606,12 +625,20 @@ export class RpcPoolManager {
         }
     }
 
-    #operationOptions(options: RpcExecutionOptions, deadlineSignal: AbortSignal): OperationOptions {
-        const signals = options.signal === undefined
-            ? [this.#closeController.signal, deadlineSignal]
-            : [options.signal, this.#closeController.signal, deadlineSignal];
-        const signal = AbortSignal.any(signals);
-        return { ...options, signal };
+    #operationCancellation(
+        options: RpcExecutionOptions,
+        chainId: number,
+        timeoutMs: number,
+        deadlineMs: number,
+    ): OperationCancellation {
+        const closeSignal = this.#closeController.signal;
+        return new OperationCancellation(
+            this.#runtime,
+            chainId,
+            timeoutMs,
+            deadlineMs,
+            options.signal === undefined ? [closeSignal] : [options.signal, closeSignal],
+        );
     }
 
     async #broadcastBranch(

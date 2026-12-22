@@ -1,3 +1,5 @@
+import { getEventListeners } from "node:events";
+
 import { Wallet, keccak256 } from "ethers";
 import type { JsonRpcProvider } from "ethers";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -2261,6 +2263,158 @@ describe("broadcast concurrency boundaries", () => {
         expect(manager.getSnapshot().totalActiveGroups).toBe(0);
         expect(manager.getSnapshot().networks[0]?.endpoints[0]?.status).toBe("available");
         expect(vi.getTimerCount()).toBe(0);
+        await manager.close();
+    });
+});
+
+describe("long-lived signal cleanup", () => {
+    afterEach(() => {
+        vi.restoreAllMocks();
+        vi.unstubAllGlobals();
+        vi.useRealTimers();
+    });
+
+    function trackSignals(rpcUrls = ["https://rpc0.example"]): {
+        readonly controller: AbortController;
+        readonly listenerCounts: () => number[];
+        readonly manager: RpcPoolManager;
+    } {
+        const NativeAbortController = globalThis.AbortController;
+        const poolSignals: AbortSignal[] = [];
+        vi.stubGlobal("AbortController", class extends NativeAbortController {
+            public constructor() {
+                super();
+                poolSignals.push(this.signal);
+            }
+        });
+        const manager = new RpcPoolManager({
+            ...config, requestTimeoutMs: 200, networks: [{ chainId: 1, rpcUrls }],
+        });
+        vi.stubGlobal("AbortController", NativeAbortController);
+        expect(poolSignals).toHaveLength(1);
+        const controller = new AbortController();
+        return {
+            controller,
+            listenerCounts: () => [controller.signal, ...poolSignals].map((signal) =>
+                getEventListeners(signal, "abort").length),
+            manager,
+        };
+    }
+
+    function stubBroadcastFetch(send: (url: string, payload: BroadcastPayload) => Promise<Response>): void {
+        vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
+            const payload = broadcastPayload(init);
+            return payload.method === "eth_chainId" ? Promise.resolve(broadcastResponse(payload)) : send(url, payload);
+        }));
+    }
+
+    it.each([
+        ["retry", "success"],
+        ["retry", "failure"],
+        ["retry", "timeout"],
+        ["retry", "abort"],
+        ["once", "success"],
+        ["once", "failure"],
+        ["once", "timeout"],
+        ["once", "abort"],
+    ] as const)("leaves nothing on long-lived signals after %s mode %s", async (mode, outcome) => {
+        vi.useFakeTimers();
+        stubBroadcastFetch(() => Promise.reject(new Error("unexpected request")));
+        const any = vi.spyOn(AbortSignal, "any");
+        const { controller, listenerCounts, manager } = trackSignals();
+        const result = deferred<string>();
+        const settled = executeInMode(manager, mode, () => result.promise, { signal: controller.signal })
+            .catch((error: unknown) => error);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(listenerCounts()).toEqual([1, 1]);
+
+        const failure = new Error(outcome);
+        if (outcome === "success") result.resolve("complete");
+        if (outcome === "failure") result.reject(failure);
+        if (outcome === "abort") controller.abort(failure);
+        if (outcome === "timeout") await vi.advanceTimersByTimeAsync(100);
+
+        expect(await settled).toEqual({
+            abort: failure, failure, success: "complete", timeout: new OperationTimeoutError(1, 100),
+        }[outcome]);
+        expect(listenerCounts()).toEqual([0, 0]);
+        expect(any).not.toHaveBeenCalled();
+        expect(vi.getTimerCount()).toBe(0);
+        await manager.close();
+    });
+
+    it("preserves the consumer reason when its own abort listener closes the pool", async () => {
+        vi.useFakeTimers();
+        stubBroadcastFetch(() => new Promise<Response>(() => undefined));
+        const { controller, listenerCounts, manager } = trackSignals();
+        const reason = new Error("shutdown");
+        controller.signal.addEventListener("abort", () => { void manager.close(); }, { once: true });
+        const operations = [
+            manager.executeOnce(1, () => new Promise<never>(() => undefined), { signal: controller.signal }),
+            manager.broadcastTransaction(1, broadcastTx, { signal: controller.signal }),
+        ].map((operation) => expect(operation).rejects.toBe(reason));
+        await vi.advanceTimersByTimeAsync(0);
+        controller.abort(reason);
+        await Promise.all(operations);
+
+        expect(listenerCounts()).toEqual([0, 0]);
+    });
+
+    it("keeps broadcast cancellation attached until the last branch settles", async () => {
+        vi.useFakeTimers();
+        const sibling = deferred<undefined>();
+        stubBroadcastFetch(async (url, payload) => {
+            if (url.includes("rpc1")) await sibling.promise;
+            return broadcastResponse(payload);
+        });
+        const any = vi.spyOn(AbortSignal, "any");
+        const { controller, listenerCounts, manager } = trackSignals(["https://rpc0.example", "https://rpc1.example"]);
+
+        await expect(manager.broadcastTransaction(1, broadcastTx, { signal: controller.signal }))
+            .resolves.toBe(broadcastHash);
+        expect(listenerCounts()).toEqual([1, 1]);
+        sibling.resolve(undefined);
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(listenerCounts()).toEqual([0, 0]);
+        expect(any).not.toHaveBeenCalled();
+        await manager.close();
+    });
+
+    it.each(["failure", "timeout"] as const)("leaves nothing after broadcast %s", async (outcome) => {
+        vi.useFakeTimers();
+        stubBroadcastFetch((_url, payload) => outcome === "timeout"
+            ? new Promise<Response>(() => undefined)
+            : Promise.resolve(Response.json({
+                id: payload.id, jsonrpc: "2.0", error: { code: -32000, message: "nonce too low" },
+            })));
+        const { controller, listenerCounts, manager } = trackSignals();
+        const operation = manager.broadcastTransaction(1, broadcastTx, { signal: controller.signal });
+        expect(listenerCounts()).toEqual([1, 1]);
+        const rejection = expect(operation).rejects.toMatchObject({
+            name: outcome === "timeout" ? "OperationTimeoutError" : "RpcBroadcastError",
+        });
+        await vi.advanceTimersByTimeAsync(outcome === "timeout" ? 100 : 0);
+        await rejection;
+
+        expect(listenerCounts()).toEqual([0, 0]);
+        await manager.close();
+    });
+
+    it("leaves nothing when broadcast times out before any send", async () => {
+        vi.useFakeTimers();
+        vi.spyOn(Math, "random").mockReturnValue(0);
+        stubBroadcastFetch(() => Promise.reject(new Error("unexpected request")));
+        const { controller, listenerCounts, manager } = trackSignals();
+        await expect(manager.executeOnce(1, () => Promise.reject(new RpcEndpointDataError())))
+            .rejects.toBeInstanceOf(RpcEndpointDataError);
+        const operation = manager.broadcastTransaction(1, broadcastTx, { signal: controller.signal });
+        const rejection = expect(operation).rejects.toBeInstanceOf(OperationTimeoutError);
+        expect(listenerCounts()).toEqual([1, 1]);
+        await vi.advanceTimersByTimeAsync(100);
+        await rejection;
+
+        expect(listenerCounts()).toEqual([0, 0]);
         await manager.close();
     });
 });
