@@ -1,3 +1,10 @@
+## [1.1.2](https://github.com/drillcoder/ethers-rpc-pool/compare/v1.1.1...v1.1.2) (2026-12-22)
+
+
+### Bug Fixes
+
+* release long-lived abort signals after each operation ([3404826](https://github.com/drillcoder/ethers-rpc-pool/commit/3404826b4042a4e539606c86412b21b829943877))
+
 ## [1.1.1](https://github.com/drillcoder/ethers-rpc-pool/compare/v1.1.0...v1.1.1) (2026-11-10)
 
 
