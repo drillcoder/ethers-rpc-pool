@@ -19,6 +19,8 @@ updates:
           - semantic-release
           - "@semantic-release/*"
       minor-and-patch:
+        patterns:
+          - "*"
         update-types:
           - minor
           - patch
