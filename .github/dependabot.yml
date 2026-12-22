@@ -14,6 +14,10 @@ updates:
       prefix-development: chore
       include: scope
     groups:
+      semantic-release:
+        patterns:
+          - semantic-release
+          - "@semantic-release/*"
       minor-and-patch:
         update-types:
           - minor
