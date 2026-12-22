@@ -1,28 +1,29 @@
 import type { RpcErrorCategory } from "../observability/types.js";
-import { RpcRequestTimeoutError, RpcTransportResponseError } from "./provider.js";
+import { RpcRequestTimeoutError } from "./request-timeout-error.js";
+import { RpcTransportResponseError } from "./response-error.js";
 
-interface RpcErrorClassificationBase {
+type RpcErrorAction = "cooldown" | "exclude" | "none";
+
+export interface RpcErrorClassification {
+    readonly action: RpcErrorAction;
     readonly category: RpcErrorCategory;
     readonly httpStatus: number | null;
-}
-
-export interface RpcCooldownClassification extends RpcErrorClassificationBase {
-    readonly action: "cooldown";
     readonly retryAfterMs?: number;
 }
 
-export interface RpcExcludeClassification extends RpcErrorClassificationBase {
-    readonly action: "exclude";
-}
-
-export interface RpcPassThroughClassification extends RpcErrorClassificationBase {
-    readonly action: "none";
-}
-
-export type RpcErrorClassification =
-    | RpcCooldownClassification
-    | RpcExcludeClassification
-    | RpcPassThroughClassification;
+const actionByCategory: Readonly<Record<RpcErrorCategory, RpcErrorAction>> = {
+    authorization: "exclude",
+    "contract-execution": "none",
+    "endpoint-data": "cooldown",
+    "http-5xx": "cooldown",
+    "invalid-params": "none",
+    network: "cooldown",
+    "quota-limit": "cooldown",
+    "rate-limit": "cooldown",
+    timeout: "cooldown",
+    unknown: "none",
+    "unsupported-method": "none",
+};
 
 const authorizationPattern = /\b(?:access denied|authentication required|forbidden|invalid api key|unauthorized)\b/iu;
 const contractExecutionPattern = /\b(?:execution reverted|revert)\b/iu;
@@ -53,122 +54,77 @@ export function parseRetryAfter(value: string | undefined, nowMs: number): numbe
     return Number.isNaN(timestamp) ? null : Math.max(0, timestamp - nowMs);
 }
 
-function cooldown(
-    category: RpcErrorCategory,
-    httpStatus: number | null,
-    retryAfterMs: number | null = null,
-): RpcCooldownClassification {
-    const classification = {
-        action: "cooldown",
-        category,
-        httpStatus,
-    } as const;
-
-    return retryAfterMs === null
-        ? Object.freeze(classification)
-        : Object.freeze({ ...classification, retryAfterMs });
-}
-
-function exclude(category: RpcErrorCategory, httpStatus: number | null): RpcExcludeClassification {
-    return Object.freeze({
-        action: "exclude",
-        category,
-        httpStatus,
-    });
-}
-
-function passThrough(category: RpcErrorCategory, httpStatus: number | null): RpcPassThroughClassification {
-    return Object.freeze({
-        action: "none",
-        category,
-        httpStatus,
-    });
-}
-
-function classifyJsonRpcError(
-    error: NonNullable<RpcTransportResponseError["jsonRpcError"]>,
-    httpStatus: number,
-    retryAfterMs: number | null,
-): RpcErrorClassification {
+function categorizeJsonRpcError(error: NonNullable<RpcTransportResponseError["jsonRpcError"]>): RpcErrorCategory {
     const message = error.message ?? "";
 
     switch (error.code) {
         case -32_602:
-            return passThrough("invalid-params", httpStatus);
+            return "invalid-params";
         case -32_601:
-            return passThrough("unsupported-method", httpStatus);
+            return "unsupported-method";
         case 3:
-            return passThrough("contract-execution", httpStatus);
+            return "contract-execution";
         default:
             break;
     }
 
     if (authorizationCodes.has(error.code)) {
-        return exclude("authorization", httpStatus);
+        return "authorization";
     }
     if (jsonRpcLimitSignatures.quotaLimitCodes.includes(error.code)) {
-        return cooldown("quota-limit", httpStatus, retryAfterMs);
+        return "quota-limit";
     }
     if (jsonRpcLimitSignatures.rateLimitCodes.includes(error.code)) {
-        return cooldown("rate-limit", httpStatus, retryAfterMs);
+        return "rate-limit";
     }
     if (contractExecutionPattern.test(message)) {
-        return passThrough("contract-execution", httpStatus);
+        return "contract-execution";
     }
     if (authorizationPattern.test(message)) {
-        return exclude("authorization", httpStatus);
+        return "authorization";
     }
     if (jsonRpcLimitSignatures.quotaLimitPattern.test(message)) {
-        return cooldown("quota-limit", httpStatus, retryAfterMs);
+        return "quota-limit";
     }
-    if (jsonRpcLimitSignatures.rateLimitPattern.test(message)) {
-        return cooldown("rate-limit", httpStatus, retryAfterMs);
-    }
-
-    return passThrough("unknown", httpStatus);
+    return jsonRpcLimitSignatures.rateLimitPattern.test(message) ? "rate-limit" : "unknown";
 }
 
-function classifyHttpResponse(error: RpcTransportResponseError, nowMs: number): RpcErrorClassification {
-    const retryAfterMs = parseRetryAfter(error.headers["retry-after"], nowMs);
-
+function categorizeResponse(error: RpcTransportResponseError): RpcErrorCategory {
     switch (error.status) {
         case 401:
         case 403:
-            return exclude("authorization", error.status);
+            return "authorization";
         case 402:
-            return cooldown("quota-limit", error.status, retryAfterMs);
+            return "quota-limit";
         case 429:
-            return cooldown("rate-limit", error.status, retryAfterMs);
+            return "rate-limit";
         default:
             break;
     }
 
-    if (error.jsonRpcError !== undefined) {
-        const jsonRpcClassification = classifyJsonRpcError(error.jsonRpcError, error.status, retryAfterMs);
-        if (jsonRpcClassification.category !== "unknown") {
-            return jsonRpcClassification;
-        }
+    const jsonRpcCategory = error.jsonRpcError === undefined ? "unknown" : categorizeJsonRpcError(error.jsonRpcError);
+    if (jsonRpcCategory !== "unknown") {
+        return jsonRpcCategory;
     }
-
     if (Math.trunc(error.status / 100) === 5) {
-        return cooldown("http-5xx", error.status, retryAfterMs);
+        return "http-5xx";
     }
-
-    if (error.invalidResponse) {
-        return cooldown("endpoint-data", error.status, retryAfterMs);
-    }
-
-    return passThrough("unknown", error.status);
+    return error.invalidResponse ? "endpoint-data" : "unknown";
 }
 
 export function classifyRpcTransportError(error: unknown, nowMs = Date.now()): RpcErrorClassification {
-    if (error instanceof RpcRequestTimeoutError) {
-        return cooldown("timeout", null);
+    if (!(error instanceof RpcTransportResponseError)) {
+        const category = error instanceof RpcRequestTimeoutError ? "timeout" : "network";
+        return Object.freeze({ action: actionByCategory[category], category, httpStatus: null });
     }
 
-    if (error instanceof RpcTransportResponseError) {
-        return classifyHttpResponse(error, nowMs);
-    }
-
-    return cooldown("network", null);
+    const category = categorizeResponse(error);
+    const action = actionByCategory[category];
+    const retryAfterMs = action === "cooldown" ? parseRetryAfter(error.headers["retry-after"], nowMs) : null;
+    return Object.freeze({
+        action,
+        category,
+        httpStatus: error.status,
+        ...(retryAfterMs === null ? {} : { retryAfterMs }),
+    });
 }

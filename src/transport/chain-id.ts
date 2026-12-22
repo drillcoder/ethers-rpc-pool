@@ -1,23 +1,6 @@
 import { RpcEndpointDataError } from "../errors/errors.js";
+import { RpcChainIdMismatchError } from "./chain-id-mismatch-error.js";
 import type { EndpointJsonRpcProvider } from "./provider.js";
-
-function createMismatchMessage(expectedChainId: number, actualChainId: number): string {
-    return `RPC endpoint uses chain ID ${String(actualChainId)} instead of expected `
-        + `chain ID ${String(expectedChainId)}`;
-}
-
-export class RpcChainIdMismatchError extends Error {
-    public override readonly name = "RpcChainIdMismatchError";
-    public readonly actualChainId: number;
-    public readonly excludedReason = "chain-id-mismatch" as const;
-    public readonly expectedChainId: number;
-
-    public constructor(expectedChainId: number, actualChainId: number) {
-        super(createMismatchMessage(expectedChainId, actualChainId));
-        this.expectedChainId = expectedChainId;
-        this.actualChainId = actualChainId;
-    }
-}
 
 function parseChainId(value: unknown): number {
     if (typeof value !== "string" || !/^0x[0-9a-f]+$/iu.test(value)) {

@@ -1,6 +1,6 @@
 import type { RpcPoolManagerConfig } from "./types.js";
 
-function assertPositiveSafeInteger(value: number, path: string): void {
+export function assertPositiveSafeInteger(value: number, path: string): void {
     if (!Number.isSafeInteger(value) || value <= 0) {
         throw new RangeError(`${path} must be a positive safe integer`);
     }

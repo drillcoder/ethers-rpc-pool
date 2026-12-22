@@ -62,6 +62,7 @@ export default tseslint.config(
             ...importX.flatConfigs.recommended.rules,
             ...importX.flatConfigs.typescript.rules,
             ...node.configs["flat/recommended-module"].rules,
+            "import-x/no-cycle": "error",
             "@typescript-eslint/consistent-type-imports": [
                 "error",
                 {

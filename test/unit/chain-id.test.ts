@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { RpcEndpointDataError } from "../../src/errors/errors.js";
-import { EndpointChainIdVerifier, RpcChainIdMismatchError } from "../../src/transport/chain-id.js";
+import { RpcChainIdMismatchError } from "../../src/transport/chain-id-mismatch-error.js";
+import { EndpointChainIdVerifier } from "../../src/transport/chain-id.js";
 import { classifyRpcTransportError } from "../../src/transport/classification.js";
 import { EndpointJsonRpcProvider } from "../../src/transport/provider.js";
 import type { HttpRequest } from "../../src/transport/provider.js";

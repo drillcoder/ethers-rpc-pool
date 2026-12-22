@@ -1,9 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import {
-    applyEndpointDataCooldown,
-    applyLongCooldown,
-    applyShortCooldown,
+    applyCooldown,
     excludeEndpoint,
     extendCooldown,
 } from "../../src/pool/cooldown.js";
@@ -22,12 +20,12 @@ function createEndpoint(): EndpointState {
     return endpoint;
 }
 
-describe("applyShortCooldown", () => {
+describe("applyCooldown with the short policy", () => {
     it("immediately cools an endpoint for five seconds after its first short failure", () => {
         const endpoint = createEndpoint();
         const random = vi.fn(() => 0);
 
-        expect(applyShortCooldown(endpoint, 1_000, { random })).toBe(6_000);
+        expect(applyCooldown(endpoint, "short", 1_000, { random })).toBe(6_000);
         expect(endpoint.status).toBe("cooling-down");
         expect(endpoint.cooldownUntil).toBe(6_000);
         expect(endpoint.failureStreaks).toEqual({ long: 0, short: 1 });
@@ -48,7 +46,7 @@ describe("applyShortCooldown", () => {
 
         for (const [index, expectedBaseDelay] of expectedBaseDelays.entries()) {
             const nowMs = index * 100_000;
-            expect(applyShortCooldown(endpoint, nowMs, { random: () => 1 })).toBe(nowMs + expectedBaseDelay * 1.2);
+            expect(applyCooldown(endpoint, "short", nowMs, { random: () => 1 })).toBe(nowMs + expectedBaseDelay * 1.2);
         }
 
         expect(endpoint.failureStreaks.short).toBe(6);
@@ -59,18 +57,18 @@ describe("applyShortCooldown", () => {
         const endpoint = createEndpoint();
 
         endpoint.cooldownUntil = 20_000;
-        expect(applyShortCooldown(endpoint, 1_000, { random: () => 0 })).toBe(20_000);
+        expect(applyCooldown(endpoint, "short", 1_000, { random: () => 0 })).toBe(20_000);
         expect(endpoint.version).toBe(1);
     });
 
     it("uses Retry-After as the minimum short cooldown", () => {
         const endpoint = createEndpoint();
 
-        expect(applyShortCooldown(endpoint, 1_000, { random: () => 0.5 }, 90_000)).toBeCloseTo(100_000);
+        expect(applyCooldown(endpoint, "short", 1_000, { random: () => 0.5 }, 90_000)).toBeCloseTo(100_000);
     });
 });
 
-describe("applyLongCooldown", () => {
+describe("applyCooldown with the long policy", () => {
     it("grows from thirty seconds to a five-minute cap independently of the short streak", () => {
         const endpoint = createEndpoint();
         const expectedBaseDelays = [30_000, 60_000, 120_000, 240_000, 300_000, 300_000];
@@ -78,7 +76,7 @@ describe("applyLongCooldown", () => {
         endpoint.failureStreaks.short = 3;
         for (const [index, expectedBaseDelay] of expectedBaseDelays.entries()) {
             const nowMs = index * 1_000_000;
-            expect(applyLongCooldown(endpoint, nowMs, { random: () => 0 })).toBe(nowMs + expectedBaseDelay);
+            expect(applyCooldown(endpoint, "long", nowMs, { random: () => 0 })).toBe(nowMs + expectedBaseDelay);
         }
 
         expect(endpoint.failureStreaks).toEqual({ long: 6, short: 3 });
@@ -87,7 +85,7 @@ describe("applyLongCooldown", () => {
     it("uses Retry-After above the policy maximum as the lower bound before jitter", () => {
         const endpoint = createEndpoint();
 
-        expect(applyLongCooldown(endpoint, 1_000, { random: () => 0.5 }, 600_000)).toBe(661_000);
+        expect(applyCooldown(endpoint, "long", 1_000, { random: () => 0.5 }, 600_000)).toBe(661_000);
         expect(endpoint.cooldownUntil).toBe(661_000);
         expect(endpoint.status).toBe("cooling-down");
     });
@@ -97,7 +95,7 @@ describe("extendCooldown", () => {
     it("honors a longer Retry-After with jitter without growing the streak or the version", () => {
         const endpoint = createEndpoint();
 
-        applyLongCooldown(endpoint, 1_000, { random: () => 0 });
+        applyCooldown(endpoint, "long", 1_000, { random: () => 0 });
         expect(extendCooldown(endpoint, 2_000, { random: () => 0.5 }, 100_000)).toBeCloseTo(112_000);
         expect(endpoint.cooldownUntil).toBeCloseTo(112_000);
         expect(endpoint.status).toBe("cooling-down");
@@ -108,7 +106,7 @@ describe("extendCooldown", () => {
     it("never shortens the current cooldown", () => {
         const endpoint = createEndpoint();
 
-        applyLongCooldown(endpoint, 1_000, { random: () => 0 });
+        applyCooldown(endpoint, "long", 1_000, { random: () => 0 });
         expect(extendCooldown(endpoint, 2_000, { random: () => 0 }, 29_000)).toBeNull();
         expect(endpoint.cooldownUntil).toBe(31_000);
     });
@@ -168,8 +166,8 @@ describe("authorization and endpoint-data failures", () => {
     it("uses a fixed five-second endpoint-data cooldown without changing failure streaks", () => {
         const endpoint = createEndpoint();
 
-        expect(applyEndpointDataCooldown(endpoint, 1_000, { random: () => 0 })).toBe(6_000);
-        expect(applyEndpointDataCooldown(endpoint, 10_000, { random: () => 1 })).toBe(16_000);
+        expect(applyCooldown(endpoint, "endpoint-data", 1_000, { random: () => 0 })).toBe(6_000);
+        expect(applyCooldown(endpoint, "endpoint-data", 10_000, { random: () => 1 })).toBe(16_000);
         expect(endpoint.status).toBe("cooling-down");
         expect(endpoint.cooldownUntil).toBe(16_000);
         expect(endpoint.failureStreaks).toEqual({ long: 0, short: 0 });
@@ -184,9 +182,9 @@ describe("authorization and endpoint-data failures", () => {
         endpoint.status = "excluded";
         endpoint.version = 3;
 
-        expect(applyShortCooldown(endpoint, 1_000, { random })).toBe(1_000);
-        expect(applyLongCooldown(endpoint, 2_000, { random })).toBe(2_000);
-        expect(applyEndpointDataCooldown(endpoint, 3_000, { random })).toBe(3_000);
+        expect(applyCooldown(endpoint, "short", 1_000, { random })).toBe(1_000);
+        expect(applyCooldown(endpoint, "long", 2_000, { random })).toBe(2_000);
+        expect(applyCooldown(endpoint, "endpoint-data", 3_000, { random })).toBe(3_000);
         excludeEndpoint(endpoint, "authorization");
 
         expect(endpoint.status).toBe("excluded");

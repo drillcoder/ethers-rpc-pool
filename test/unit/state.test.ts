@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { applyShortCooldown, excludeEndpoint } from "../../src/pool/cooldown.js";
+import { applyCooldown, excludeEndpoint } from "../../src/pool/cooldown.js";
 import {
     getEndpointCandidates,
     isEndpointReservationCurrent,
@@ -463,7 +463,7 @@ describe("candidate inspection and reservation", () => {
             try {
                 return await Promise.reject(error);
             } catch (failure: unknown) {
-                applyShortCooldown(endpoint, 100, { random: () => 0 });
+                applyCooldown(endpoint, "short", 100, { random: () => 0 });
                 throw failure;
             }
         })).rejects.toBe(error);
@@ -506,7 +506,7 @@ describe("candidate inspection and reservation", () => {
     it("does not let a late probe success erase a newer cooldown", async () => {
         const { endpoint, network, reservation } = reserveExpiredProbe();
 
-        applyShortCooldown(endpoint, 200, { random: () => 0 });
+        applyCooldown(endpoint, "short", 200, { random: () => 0 });
         await runEndpointReservation(network, reservation, () => Promise.resolve());
 
         expect(endpoint.status).toBe("cooling-down");

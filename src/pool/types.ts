@@ -1,3 +1,5 @@
+import type { JsonRpcProvider } from "ethers";
+
 import type { RpcPoolLogger } from "../observability/types.js";
 
 export interface RpcNetworkConfig {
@@ -11,6 +13,8 @@ export interface RpcPoolManagerConfig {
     readonly operationTimeoutMs: number;
     readonly logger?: RpcPoolLogger;
 }
+
+export type RpcCallback<Result> = (provider: JsonRpcProvider) => Promise<Result>;
 
 export interface RpcExecutionOptions {
     readonly timeoutMs?: number;

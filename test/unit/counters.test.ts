@@ -58,12 +58,13 @@ describe("RPC counters", () => {
         expect(onRequest).toHaveBeenCalledWith("eth_chainId", expect.any(Number));
         expect(onError).toHaveBeenCalledOnce();
         expect(onError).toHaveBeenCalledWith(
-            "eth_chainId",
-            failure,
+            {
+                durationMs: expect.any(Number) as number,
+                finishedAt: expect.any(Number) as number,
+                method: "eth_chainId",
+                startedAt: expect.any(Number) as number,
+            },
             { action: "cooldown", category: "network", httpStatus: null },
-            expect.any(Number),
-            expect.any(Number),
-            expect.any(Number),
         );
         provider.destroy();
     });

@@ -1,17 +1,11 @@
 import { JsonRpcProvider } from "ethers";
 import { describe, expect, it, vi } from "vitest";
 
-import {
-    EndpointJsonRpcProvider,
-    getRpcFailure,
-    RpcRequestTimeoutError,
-    RpcTransportResponseError,
-} from "../../src/transport/provider.js";
+import { EndpointJsonRpcProvider, getRpcFailure } from "../../src/transport/provider.js";
 import type { HttpRequest } from "../../src/transport/provider.js";
-import type {
-    RuntimeDependencies,
-    TimerHandle,
-} from "../../src/pool/runtime.js";
+import { RpcRequestTimeoutError } from "../../src/transport/request-timeout-error.js";
+import { RpcTransportResponseError } from "../../src/transport/response-error.js";
+import type { TimerHandle } from "../../src/pool/runtime.js";
 
 const rpcUrl = "https://rpc.example/";
 
@@ -116,10 +110,9 @@ describe("EndpointJsonRpcProvider", () => {
         const request = vi.fn<HttpRequest>(() => Promise.reject(reason));
         const provider = new EndpointJsonRpcProvider(rpcUrl, 1, providerOptions(request));
 
-        await expect(provider.runWithDeadline(
-            performance.now() + 1_000,
+        await expect(provider.runInContext(
             async () => await provider.getBlockNumber(),
-            controller.signal,
+            { signal: controller.signal },
         )).rejects.toBe(reason);
         expect(request).not.toHaveBeenCalled();
         provider.destroy();
@@ -406,36 +399,7 @@ describe("EndpointJsonRpcProvider", () => {
         provider.destroy();
     });
 
-    it("uses the smaller remaining operation budget as the request timeout", async () => {
-        const timerHandle = {} as TimerHandle;
-        const setTimeout = vi.fn(() => timerHandle);
-        const clearTimeout = vi.fn();
-        const runtime: Partial<RuntimeDependencies> = {
-            clearTimeout,
-            monotonicNow: () => 750,
-            setTimeout,
-        };
-        const request = vi.fn<HttpRequest>(() =>
-            Promise.resolve(jsonResponse("0x2a", 1)),
-        );
-        const provider = new EndpointJsonRpcProvider(rpcUrl, 1, {
-            request,
-            requestTimeoutMs: 1_000,
-            runtime,
-        });
-
-        await expect(
-            provider.runWithDeadline(1_000, async () => await provider.getBlockNumber()),
-        ).resolves.toBe(42);
-
-        expect(setTimeout).toHaveBeenCalledWith(expect.any(Function), 250);
-        expect(clearTimeout).toHaveBeenCalledWith(timerHandle);
-        expect(request.mock.calls[0]?.[1].signal).toBeInstanceOf(AbortSignal);
-
-        provider.destroy();
-    });
-
-    it("uses requestTimeoutMs when the operation has more time remaining", async () => {
+    it("limits a request in an attempt context with requestTimeoutMs", async () => {
         const setTimeout = vi.fn(globalThis.setTimeout);
         const clearTimeout = vi.fn(globalThis.clearTimeout);
         const request = vi.fn<HttpRequest>(() =>
@@ -452,38 +416,11 @@ describe("EndpointJsonRpcProvider", () => {
         });
 
         await expect(
-            provider.runWithDeadline(1_000, async () => await provider.getBlockNumber()),
+            provider.runInContext(async () => await provider.getBlockNumber()),
         ).resolves.toBe(42);
 
         expect(setTimeout).toHaveBeenCalledWith(expect.any(Function), 100);
         expect(clearTimeout).toHaveBeenCalledOnce();
-
-        provider.destroy();
-    });
-
-    it("refuses to start a request after the operation deadline", async () => {
-        const request = vi.fn<HttpRequest>();
-        const provider = new EndpointJsonRpcProvider(rpcUrl, 1, {
-            request,
-            requestTimeoutMs: 1_000,
-            runtime: {
-                monotonicNow: () => 1_000,
-            },
-        });
-
-        await expect(
-            provider.runWithDeadline(
-                1_000,
-                async () =>
-                    await provider._send({
-                        id: 1,
-                        jsonrpc: "2.0",
-                        method: "eth_blockNumber",
-                        params: [],
-                    }),
-            ),
-        ).rejects.toEqual(new RpcRequestTimeoutError(0));
-        expect(request).not.toHaveBeenCalled();
 
         provider.destroy();
     });
@@ -530,19 +467,22 @@ describe("EndpointJsonRpcProvider", () => {
         provider.destroy();
     });
 
-    it("does not send when serialization consumes the remaining deadline", async () => {
-        let now = 0;
+    it("checks the request permission after serialization and before accounting", async () => {
+        const rejection = new Error("budget is spent");
+        let serialized = false;
         const request = vi.fn<HttpRequest>();
         const observer = { onError: vi.fn(), onRequest: vi.fn(), onResponse: vi.fn() };
         const provider = new EndpointJsonRpcProvider(rpcUrl, 1, {
             ...providerOptions(request),
             observer,
-            runtime: { monotonicNow: () => now },
         });
-        const params = [{ toJSON: () => { now = 101; return "encoded"; } }];
+        const params = [{ toJSON: () => { serialized = true; return "encoded"; } }];
+        const beforeRequest = (): void => {
+            if (serialized) throw rejection;
+        };
 
-        await expect(provider.runWithDeadline(100, async () => await provider.send("test", params)))
-            .rejects.toEqual(new RpcRequestTimeoutError(0));
+        await expect(provider.runInContext(async () => await provider.send("test", params), { beforeRequest }))
+            .rejects.toBe(rejection);
         expect(request).not.toHaveBeenCalled();
         expect(observer.onRequest).not.toHaveBeenCalled();
         provider.destroy();
@@ -591,20 +531,6 @@ describe("EndpointJsonRpcProvider", () => {
         provider.destroy();
     });
 
-    it("rejects transport when the reservation becomes stale", async () => {
-        const request = vi.fn<HttpRequest>();
-        const provider = new EndpointJsonRpcProvider(rpcUrl, 1, providerOptions(request));
-
-        await expect(provider.runWithDeadline(
-            Number.POSITIVE_INFINITY,
-            async () => await provider.send("eth_blockNumber", []),
-            undefined,
-            () => false,
-        )).rejects.toThrow("Reserved RPC endpoint is no longer available");
-        expect(request).not.toHaveBeenCalled();
-        provider.destroy();
-    });
-
     it("aborts an unawaited request when its attempt context closes", async () => {
         let pending: Promise<unknown> | undefined;
         const request = vi.fn<HttpRequest>((_input, init) => new Promise((_resolve, reject) => {
@@ -614,7 +540,7 @@ describe("EndpointJsonRpcProvider", () => {
         }));
         const provider = new EndpointJsonRpcProvider(rpcUrl, 1, providerOptions(request));
 
-        await provider.runWithDeadline(Number.POSITIVE_INFINITY, () => {
+        await provider.runInContext(() => {
             pending = provider.send("eth_blockNumber", []);
             return Promise.resolve();
         });
@@ -640,12 +566,12 @@ describe("EndpointJsonRpcProvider", () => {
         expect(subscriber.pollingInterval).toBe(25);
 
         try {
-            await provider.runWithDeadline(1_000, async () => await provider.on("block", listener));
+            await provider.runInContext(async () => await provider.on("block", listener));
             await vi.advanceTimersByTimeAsync(10);
             expect(request.mock.calls.length).toBeGreaterThanOrEqual(2);
             expect(listener.mock.calls[0]?.[0]).toBe(2);
 
-            await provider.runWithDeadline(1_000, () => {
+            await provider.runInContext(() => {
                 provider.pause();
                 provider.resume();
                 return Promise.resolve();
@@ -702,7 +628,7 @@ describe("EndpointJsonRpcProvider", () => {
         const filter = { address: "0x0000000000000000000000000000000000000001" };
 
         try {
-            await provider.runWithDeadline(1_000, async () => await provider.on(filter, listener));
+            await provider.runInContext(async () => await provider.on(filter, listener));
             await vi.advanceTimersByTimeAsync(20);
             expect(listener).toHaveBeenCalled();
             expect(listener.mock.calls[0]?.[0]).toMatchObject({ blockNumber: 2 });

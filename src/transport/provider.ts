@@ -10,11 +10,15 @@ import type {
     Subscription,
 } from "ethers";
 
-import { EndpointReservationUnavailableError } from "../pool/attempt.js";
 import { createRuntime } from "../pool/runtime.js";
 import type { RuntimeDependencies } from "../pool/runtime.js";
 import { classifyRpcTransportError } from "./classification.js";
 import type { RpcErrorClassification } from "./classification.js";
+import { isJsonRpcReply } from "./json-rpc.js";
+import type { JsonRpcReply } from "./json-rpc.js";
+import { RpcRequestTimeoutError } from "./request-timeout-error.js";
+import { RpcTransportResponseError } from "./response-error.js";
+import { wrapSubscriber } from "./subscriber.js";
 
 export type HttpRequest = (
     input: string,
@@ -28,29 +32,32 @@ export interface EndpointJsonRpcProviderOptions {
     readonly runtime?: Partial<RuntimeDependencies>;
 }
 
-export interface RpcTransportObserver {
-    onError(
-        method: string,
-        error: unknown,
-        failure: RpcErrorClassification,
-        startedAt: number,
-        finishedAt: number,
-        durationMs: number,
-    ): void;
-    onRequest(method: string, startedAt: number): void;
-    onResponse(method: string, startedAt: number, finishedAt: number, durationMs: number): void;
+export interface FinishedRpcRequest {
+    readonly method: string;
+    readonly startedAt: number;
+    readonly finishedAt: number;
+    readonly durationMs: number;
 }
 
-interface RequestContext {
-    readonly controller: AbortController;
-    readonly deadlineMs: number;
-    readonly isReservationCurrent: () => boolean;
+export interface RpcTransportObserver {
+    onError(request: FinishedRpcRequest, failure: RpcErrorClassification): void;
+    onRequest(method: string, startedAt: number): void;
+    onResponse(request: FinishedRpcRequest): void;
+}
+
+export interface RequestContextOptions {
+    readonly beforeRequest?: () => void;
     readonly signal?: AbortSignal;
 }
 
-interface TransportResult {
+interface RequestContext {
+    readonly beforeRequest: (() => void) | undefined;
+    readonly signal: AbortSignal;
+}
+
+interface TransportReply {
     readonly headers: Readonly<Record<string, string>>;
-    readonly result: JsonRpcResult;
+    readonly reply: JsonRpcReply;
     readonly status: number;
 }
 
@@ -59,51 +66,23 @@ interface RpcErrorResponse {
     readonly error: Readonly<JsonRpcError["error"]>;
 }
 
-const rpcFailures = new WeakMap<object, RpcErrorClassification>();
-const rpcErrorResponses = new WeakMap<object, RpcErrorResponse>();
-
-export function getRpcErrorResponse(error: unknown): RpcErrorResponse | undefined {
-    return typeof error === "object" && error !== null ? rpcErrorResponses.get(error) : undefined;
+interface RpcFailure {
+    readonly classification: RpcErrorClassification;
+    readonly response?: RpcErrorResponse;
 }
 
-function markRpcFailure(error: object, failure: RpcErrorClassification): void {
-    rpcFailures.set(error, failure);
-}
+const rpcFailures = new WeakMap<object, RpcFailure>();
 
-export function getRpcFailure(error: unknown): RpcErrorClassification | undefined {
+function findRpcFailure(error: unknown): RpcFailure | undefined {
     return typeof error === "object" && error !== null ? rpcFailures.get(error) : undefined;
 }
 
-export class RpcTransportResponseError extends Error {
-    public override readonly name = "RpcTransportResponseError";
-    public readonly headers: Readonly<Record<string, string>>;
-    public readonly jsonRpcError: Readonly<JsonRpcError["error"]> | undefined;
-    public readonly status: number;
-    public readonly invalidResponse: boolean;
-
-    public constructor(
-        status: number,
-        headers: Readonly<Record<string, string>>,
-        jsonRpcError: Readonly<JsonRpcError["error"]> | undefined,
-        options?: ErrorOptions,
-        invalidResponse = false,
-    ) {
-        super("RPC transport received an error response", options);
-        this.status = status;
-        this.headers = headers;
-        this.jsonRpcError = jsonRpcError;
-        this.invalidResponse = invalidResponse;
-    }
+export function getRpcErrorResponse(error: unknown): RpcErrorResponse | undefined {
+    return findRpcFailure(error)?.response;
 }
 
-export class RpcRequestTimeoutError extends Error {
-    public override readonly name = "RpcRequestTimeoutError";
-    public readonly timeoutMs: number;
-
-    public constructor(timeoutMs: number) {
-        super(`RPC request timed out after ${String(timeoutMs)} ms`);
-        this.timeoutMs = timeoutMs;
-    }
+export function getRpcFailure(error: unknown): RpcErrorClassification | undefined {
+    return findRpcFailure(error)?.classification;
 }
 
 export class EndpointJsonRpcProvider extends JsonRpcProvider {
@@ -134,22 +113,20 @@ export class EndpointJsonRpcProvider extends JsonRpcProvider {
         this.#runtime = createRuntime(options.runtime);
     }
 
-    public async runWithDeadline<Result>(
-        deadlineMs: number,
+    public async runInContext<Result>(
         operation: () => Promise<Result>,
-        signal?: AbortSignal,
-        isReservationCurrent: () => boolean = () => true,
+        { beforeRequest, signal }: RequestContextOptions = {},
     ): Promise<Result> {
         const controller = new AbortController();
-        const context: RequestContext = {
-            controller,
-            deadlineMs,
-            isReservationCurrent,
-            ...(signal === undefined ? {} : { signal }),
-        };
+        const abort = (): void => { controller.abort(signal?.reason); };
+        signal?.addEventListener("abort", abort, { once: true });
+        if (signal?.aborted === true) {
+            abort();
+        }
         try {
-            return await this.#context.run(context, operation);
+            return await this.#context.run({ beforeRequest, signal: controller.signal }, operation);
         } finally {
+            signal?.removeEventListener("abort", abort);
             controller.abort(new Error("RPC attempt context is no longer active"));
         }
     }
@@ -162,8 +139,7 @@ export class EndpointJsonRpcProvider extends JsonRpcProvider {
             method,
             params,
         };
-        // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- _send returns one response per payload.
-        const response = (await this._send(payload))[0]!;
+        const response = await this.#sendOne(payload);
         return (response as { readonly result: unknown }).result;
     }
 
@@ -187,45 +163,8 @@ export class EndpointJsonRpcProvider extends JsonRpcProvider {
     }
 
     #wrapSubscriber(subscriber: Subscriber): Subscriber {
-        const existing = this.#subscriberWrappers.get(subscriber);
-        if (existing !== undefined) {
-            return existing;
-        }
-        const runOutsideAttempt = (operation: () => void): void => {
-            this.#context.exit(operation);
-        };
-        const wrapper: Subscriber = {
-            pause: (dropWhilePaused?: boolean) => {
-                runOutsideAttempt(() => {
-                    subscriber.pause(dropWhilePaused);
-                });
-            },
-            resume: () => {
-                runOutsideAttempt(() => {
-                    subscriber.resume();
-                });
-            },
-            start: () => {
-                runOutsideAttempt(() => {
-                    subscriber.start();
-                });
-            },
-            stop: () => {
-                runOutsideAttempt(() => {
-                    subscriber.stop();
-                });
-            },
-        };
-        if (subscriber.pollingInterval !== undefined) {
-            Object.defineProperty(wrapper, "pollingInterval", {
-                configurable: true,
-                enumerable: true,
-                get: () => subscriber.pollingInterval,
-                set: (value: number) => {
-                    subscriber.pollingInterval = value;
-                },
-            });
-        }
+        const wrapper = this.#subscriberWrappers.get(subscriber)
+            ?? wrapSubscriber(subscriber, (operation) => { this.#context.exit(operation); });
         this.#subscriberWrappers.set(subscriber, wrapper);
         return wrapper;
     }
@@ -234,99 +173,62 @@ export class EndpointJsonRpcProvider extends JsonRpcProvider {
         if (this.destroyed) {
             throw makeError("provider destroyed", "UNSUPPORTED_OPERATION", { operation: "send" });
         }
-        const context = this.#context.getStore();
-        if (context !== undefined) {
-            context.signal?.throwIfAborted();
-            context.controller.signal.throwIfAborted();
-            if (!context.isReservationCurrent()) {
-                throw new EndpointReservationUnavailableError();
-            }
-        }
         const serializedBody = JSON.stringify(payload);
-        const deadlineMs = context?.deadlineMs;
-        const remainingMs =
-            deadlineMs === undefined
-                ? Number.POSITIVE_INFINITY
-                : deadlineMs - this.#runtime.monotonicNow();
-        if (remainingMs <= 0) {
-            throw new RpcRequestTimeoutError(0);
-        }
+        const context = this.#context.getStore();
+        context?.signal.throwIfAborted();
+        context?.beforeRequest?.();
 
+        const { method } = payload;
         const startedAt = this.#runtime.epochNow();
         const startedMonotonic = this.#runtime.monotonicNow();
-        this.#observer?.onRequest(payload.method, startedAt);
+        const finish = (finishedAt: number): FinishedRpcRequest => ({
+            durationMs: this.#runtime.monotonicNow() - startedMonotonic,
+            finishedAt,
+            method,
+            startedAt,
+        });
+        this.#observer?.onRequest(method, startedAt);
         try {
-            const transportResult = await this.#requestPayload(payload, serializedBody, context, remainingMs);
-            const { result } = transportResult;
+            const { headers, reply, status } = await this.#requestReply(payload, serializedBody, context?.signal);
             const finishedAt = this.#runtime.epochNow();
-            if ("error" in result) {
-                const transportError = new RpcTransportResponseError(
-                    transportResult.status,
-                    transportResult.headers,
-                    Object.freeze({ ...(result as JsonRpcError).error }),
-                );
-                const error = super.getRpcError(payload, result as JsonRpcError);
-                const failure = classifyRpcTransportError(transportError, finishedAt);
-                markRpcFailure(error, failure);
-                rpcErrorResponses.set(error, {
-                    method: payload.method,
-                    error: Object.freeze({ ...(result as JsonRpcError).error }),
-                });
-                this.#observer?.onError(
-                    payload.method,
-                    error,
-                    failure,
-                    startedAt,
+            if ("error" in reply) {
+                const jsonRpcError = Object.freeze({ ...reply.error });
+                const classification = classifyRpcTransportError(
+                    new RpcTransportResponseError(status, headers, jsonRpcError),
                     finishedAt,
-                    this.#runtime.monotonicNow() - startedMonotonic,
                 );
+                const error = super.getRpcError(payload, reply);
+                rpcFailures.set(error, { classification, response: { error: jsonRpcError, method } });
+                this.#observer?.onError(finish(finishedAt), classification);
                 throw error;
             }
-            this.#observer?.onResponse(
-                payload.method,
-                startedAt,
-                finishedAt,
-                this.#runtime.monotonicNow() - startedMonotonic,
-            );
-            return result;
+            this.#observer?.onResponse(finish(finishedAt));
+            return reply;
         } catch (error: unknown) {
             if (getRpcFailure(error) !== undefined) {
                 throw error;
             }
             const finishedAt = this.#runtime.epochNow();
-            const failure = classifyRpcTransportError(error, finishedAt);
+            const classification = classifyRpcTransportError(error, finishedAt);
             if (typeof error === "object" && error !== null) {
-                markRpcFailure(error, failure);
+                rpcFailures.set(error, { classification });
             }
-            this.#observer?.onError(
-                payload.method,
-                error,
-                failure,
-                startedAt,
-                finishedAt,
-                this.#runtime.monotonicNow() - startedMonotonic,
-            );
+            this.#observer?.onError(finish(finishedAt), classification);
             throw error;
         }
     }
 
-    async #requestPayload(
+    async #requestReply(
         payload: JsonRpcPayload,
         serializedBody: string,
-        context: RequestContext | undefined,
-        remainingMs: number,
-    ): Promise<TransportResult> {
-        const timeoutMs = Math.min(this.#requestTimeoutMs, remainingMs);
+        contextSignal: AbortSignal | undefined,
+    ): Promise<TransportReply> {
         const controller = new AbortController();
-        const abort = (): void => {
-            controller.abort(context?.signal?.reason ?? context?.controller.signal.reason);
-        };
-        const attemptSignal = context?.controller.signal;
-        context?.signal?.addEventListener("abort", abort, { once: true });
-        attemptSignal?.addEventListener("abort", abort, { once: true });
+        const abort = (): void => { controller.abort(contextSignal?.reason); };
+        contextSignal?.addEventListener("abort", abort, { once: true });
         const timeout = this.#runtime.setTimeout(() => {
-            controller.abort(new RpcRequestTimeoutError(timeoutMs));
-        }, timeoutMs);
+            controller.abort(new RpcRequestTimeoutError(this.#requestTimeoutMs));
+        }, this.#requestTimeoutMs);
 
         try {
             const response = await this.#request(this.#url, {
@@ -337,80 +239,27 @@ export class EndpointJsonRpcProvider extends JsonRpcProvider {
                 method: "POST",
                 signal: controller.signal,
             });
-            const headers = Object.freeze(
-                Object.fromEntries(response.headers.entries()),
-            );
+            const { ok, status } = response;
+            const headers = Object.freeze(Object.fromEntries(response.headers.entries()));
             let body: unknown;
 
             try {
                 body = await response.json();
             } catch (cause) {
-                throw new RpcTransportResponseError(
-                    response.status,
-                    headers,
-                    undefined,
-                    { cause },
-                    response.ok,
-                );
+                throw new RpcTransportResponseError(status, headers, undefined, { cause }, ok);
             }
 
-            const validEnvelope = isJsonRpcResult(body, payload.id);
-            const jsonRpcError = validEnvelope && "error" in (body as JsonRpcResult)
-                ? (body as JsonRpcError).error
+            const reply = isJsonRpcReply(body, payload.id) ? body : undefined;
+            if (ok && reply !== undefined) {
+                return { headers, reply, status };
+            }
+            const jsonRpcError = reply !== undefined && "error" in reply
+                ? Object.freeze({ ...reply.error })
                 : undefined;
-            if (!response.ok) {
-                throw new RpcTransportResponseError(
-                    response.status,
-                    headers,
-                    jsonRpcError === undefined
-                        ? undefined
-                        : Object.freeze({ ...jsonRpcError }),
-                );
-            }
-
-            if (!validEnvelope) {
-                throw new RpcTransportResponseError(
-                    response.status,
-                    headers,
-                    undefined,
-                    undefined,
-                    true,
-                );
-            }
-
-            return {
-                headers,
-                result: body as JsonRpcResult,
-                status: response.status,
-            };
+            throw new RpcTransportResponseError(status, headers, jsonRpcError, undefined, ok);
         } finally {
-            context?.signal?.removeEventListener("abort", abort);
-            attemptSignal?.removeEventListener("abort", abort);
+            contextSignal?.removeEventListener("abort", abort);
             this.#runtime.clearTimeout(timeout);
         }
     }
-}
-
-function isJsonRpcResult(body: unknown, expectedId: number | string): body is JsonRpcResult {
-    if (typeof body !== "object" || body === null || Array.isArray(body)) {
-        return false;
-    }
-    const record = body as Record<string, unknown>;
-    if (record.jsonrpc !== "2.0" || record.id !== expectedId) {
-        return false;
-    }
-    const hasResult = Object.hasOwn(record, "result");
-    const hasError = Object.hasOwn(record, "error");
-    if (hasResult === hasError) {
-        return false;
-    }
-    if (!hasError) {
-        return true;
-    }
-    const error = record.error;
-    if (typeof error !== "object" || error === null || Array.isArray(error)) {
-        return false;
-    }
-    const rpcError = error as Record<string, unknown>;
-    return typeof rpcError.code === "number" && Number.isInteger(rpcError.code) && typeof rpcError.message === "string";
 }

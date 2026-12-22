@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { JsonRpcProvider } from "ethers";
 
 import { RpcPoolManager } from "../../src/index.js";
-import { EndpointJsonRpcProvider, RpcRequestTimeoutError } from "../../src/transport/provider.js";
+import { EndpointJsonRpcProvider } from "../../src/transport/provider.js";
+import { RpcRequestTimeoutError } from "../../src/transport/request-timeout-error.js";
 import { createRpcTestServer, enqueueRpcResult } from "./rpc-server.js";
 import type { RpcTestServer } from "./rpc-server.js";
 

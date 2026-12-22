@@ -5,7 +5,8 @@ import {
     jsonRpcLimitSignatures,
     parseRetryAfter,
 } from "../../src/transport/classification.js";
-import { RpcRequestTimeoutError, RpcTransportResponseError } from "../../src/transport/provider.js";
+import { RpcRequestTimeoutError } from "../../src/transport/request-timeout-error.js";
+import { RpcTransportResponseError } from "../../src/transport/response-error.js";
 import type { RpcErrorCategory } from "../../src/observability/types.js";
 
 const noHeaders = Object.freeze({});
