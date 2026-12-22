@@ -1,3 +1,14 @@
+# [1.2.0](https://github.com/drillcoder/ethers-rpc-pool/compare/v1.1.2...v1.2.0) (2026-12-22)
+
+### Bug Fixes
+
+* check executeOnEach budget before each request ([280be0b](https://github.com/drillcoder/ethers-rpc-pool/commit/280be0b81a45f47f929f16e5ea82d9ff8f694090))
+* report operation deadline as OperationTimeoutError without cooldown ([6c9a88e](https://github.com/drillcoder/ethers-rpc-pool/commit/6c9a88e503bf37e16e14301811eeb7084dbdc641))
+
+### Features
+
+* add executeOnEach for per-endpoint results ([364e055](https://github.com/drillcoder/ethers-rpc-pool/commit/364e055a0ec5081fb1870831a4050d7881fda415))
+
 ## [1.1.2](https://github.com/drillcoder/ethers-rpc-pool/compare/v1.1.1...v1.1.2) (2026-12-22)
 
 
