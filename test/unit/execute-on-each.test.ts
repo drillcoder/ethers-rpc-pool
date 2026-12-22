@@ -365,6 +365,28 @@ describe("executeOnEach deadline, cancellation and closing", () => {
         expectIdle(pool);
     });
 
+    it("sends nothing when the budget is spent before the deadline timer fires", async () => {
+        useDeterministicTime();
+        const { callsOf } = stubRpc({ [firstUrl]: hang, [secondUrl]: hang });
+        const pool = createPool([firstUrl, secondUrl]);
+        const now = performance.now.bind(performance);
+        const operation = pool.executeOnEach(1, async (provider) => {
+            vi.spyOn(performance, "now").mockImplementation(() => now() + 2_000);
+            return await provider.getBlockNumber();
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        const sent = [firstUrl, secondUrl].map((url) => callsOf(url));
+        await vi.advanceTimersByTimeAsync(2_000);
+
+        expect(sent).toEqual([0, 0]);
+        expect(valuesOf(await operation)).toEqual([
+            new OperationTimeoutError(1, 2_000),
+            new OperationTimeoutError(1, 2_000),
+        ]);
+        expect(statuses(pool)).toEqual(["available", "available"]);
+        expectIdle(pool);
+    });
+
     it("returns as soon as the last branch settles before the deadline", async () => {
         useDeterministicTime();
         stubRpc({ [firstUrl]: answer("0x1", 40), [secondUrl]: answer("0x2", 90), [thirdUrl]: status(503) });

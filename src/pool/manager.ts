@@ -369,7 +369,7 @@ export class RpcPoolManager {
         const branchOptions: OperationOptions = { signal: branchCancellation.signal };
         try {
             const branches = await this.#launchOnDistinctEndpoints(network, maxCount, branchOptions, (reservation) =>
-                this.#executeBranch(network, reservation, callback, branchOptions));
+                this.#executeBranch(network, reservation, callback, branchCancellation));
             const results = await raceWithAbort(() => Promise.all(branches), callCancellation.signal);
             return Object.freeze(results.sort((left, right) => left.endpointNumber - right.endpointNumber));
         } finally {
@@ -580,24 +580,28 @@ export class RpcPoolManager {
         network: NetworkState<ManagedEndpoint>,
         reservation: EndpointReservation<ManagedEndpoint>,
         callback: (provider: JsonRpcProvider) => Promise<Result>,
-        options: OperationOptions,
+        cancellation: OperationCancellation,
     ): Promise<RpcEndpointResult<Result>> {
         const endpoint = reservation.endpoint;
+        const { signal } = cancellation;
         const { endpointNumber, hostname } = endpoint;
         let callbackStarted = false;
         try {
             const value = await runEndpointReservation(network, reservation, async () =>
                 await endpoint.provider.runWithDeadline(deadlineEnforcedBySignalMs, async () => {
                     await endpoint.verifier.verify();
-                    options.signal.throwIfAborted();
+                    signal.throwIfAborted();
                     callbackStarted = true;
-                    return await raceWithAbort(() => callback(endpoint.provider), options.signal);
-                }, options.signal, () => isEndpointReservationCurrent(reservation)));
+                    return await raceWithAbort(() => callback(endpoint.provider), signal);
+                }, signal, () => {
+                    cancellation.throwIfAbortedOrExpired();
+                    return isEndpointReservationCurrent(reservation);
+                }));
             this.#emitRecovery(reservation.requiresProbe, endpoint);
             return Object.freeze({ endpointNumber, hostname, status: "fulfilled", value });
         } catch (error: unknown) {
-            if (options.signal.aborted) {
-                const reason: unknown = options.signal.reason;
+            if (signal.aborted) {
+                const reason: unknown = signal.reason;
                 return Object.freeze({ endpointNumber, hostname, status: "rejected", reason });
             }
             this.#handleFailure(reservation, error, callbackStarted, "once");
