@@ -41,6 +41,8 @@ import {
 import type { EndpointFailureStreaks, EndpointReservation, EndpointState, NetworkState, PoolState } from "./state.js";
 import type {
     RpcBroadcastOptions,
+    RpcEachExecutionOptions,
+    RpcEndpointResult,
     RpcExecutionOptions,
     RpcPoolManagerConfig,
 } from "./types.js";
@@ -181,19 +183,25 @@ interface PreviousFailure {
 type OperationOptions = Omit<RpcExecutionOptions, "signal"> & { readonly signal: AbortSignal };
 type ExecutionMode = "once" | "retry";
 
+const deadlineEnforcedBySignalMs = Number.POSITIVE_INFINITY;
+
+interface OperationDeadline {
+    readonly chainId: number;
+    readonly deadlineMs: number;
+    readonly timeoutMs: number;
+}
+
 class OperationCancellation {
     public readonly signal: AbortSignal;
     readonly #controller = new AbortController();
     readonly #runtime: RuntimeDependencies;
     readonly #sourcesByPriority: readonly AbortSignal[];
-    readonly #timer: TimerHandle;
+    readonly #timer: TimerHandle | null;
 
     public constructor(
         runtime: RuntimeDependencies,
-        chainId: number,
-        timeoutMs: number,
-        deadlineMs: number,
         sourcesByPriority: readonly AbortSignal[],
+        deadline?: OperationDeadline,
     ) {
         this.#runtime = runtime;
         this.signal = this.#controller.signal;
@@ -201,13 +209,15 @@ class OperationCancellation {
         for (const source of sourcesByPriority) {
             source.addEventListener("abort", this.#abortWithHighestPriorityReason, { once: true });
         }
-        this.#timer = runtime.setTimeout(() => {
-            this.#controller.abort(new OperationTimeoutError(chainId, timeoutMs));
-        }, Math.max(0, deadlineMs - runtime.monotonicNow()));
+        this.#timer = deadline === undefined ? null : runtime.setTimeout(() => {
+            this.#controller.abort(new OperationTimeoutError(deadline.chainId, deadline.timeoutMs));
+        }, Math.max(0, deadline.deadlineMs - runtime.monotonicNow()));
     }
 
     public dispose(): void {
-        this.#runtime.clearTimeout(this.#timer);
+        if (this.#timer !== null) {
+            this.#runtime.clearTimeout(this.#timer);
+        }
         for (const source of this.#sourcesByPriority) {
             source.removeEventListener("abort", this.#abortWithHighestPriorityReason);
         }
@@ -222,6 +232,12 @@ class OperationCancellation {
 function assertOperationTimeout(timeoutMs: number): void {
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) {
         throw new RangeError("timeoutMs must be a positive safe integer");
+    }
+}
+
+function assertMaxCount(maxCount: number): void {
+    if (!Number.isSafeInteger(maxCount) || maxCount <= 0) {
+        throw new RangeError("maxCount must be a positive safe integer");
     }
 }
 
@@ -318,6 +334,37 @@ export class RpcPoolManager {
         );
     }
 
+    public async executeOnEach<Result>(
+        chainId: number,
+        callback: (provider: JsonRpcProvider) => Promise<Result>,
+        options: RpcEachExecutionOptions = {},
+    ): Promise<readonly RpcEndpointResult<Result>[]> {
+        this.#assertOpen();
+        const network = this.#network(chainId);
+        const maxCount = options.maxCount ?? network.endpoints.length;
+        assertMaxCount(maxCount);
+        const timeoutMs = options.timeoutMs ?? this.#operationTimeoutMs;
+        assertOperationTimeout(timeoutMs);
+        options.signal?.throwIfAborted();
+        const deadlineMs = this.#runtime.monotonicNow() + timeoutMs;
+        const callCancellation = this.#operationCancellation(options);
+        const branchCancellation = new OperationCancellation(
+            this.#runtime,
+            [callCancellation.signal],
+            { chainId, deadlineMs, timeoutMs },
+        );
+        const branchOptions: OperationOptions = { signal: branchCancellation.signal };
+        try {
+            const branches = await this.#launchOnDistinctEndpoints(network, maxCount, branchOptions, (reservation) =>
+                this.#executeBranch(network, reservation, callback, branchOptions));
+            const results = await raceWithAbort(() => Promise.all(branches), callCancellation.signal);
+            return Object.freeze(results.sort((left, right) => left.endpointNumber - right.endpointNumber));
+        } finally {
+            branchCancellation.dispose();
+            callCancellation.dispose();
+        }
+    }
+
     public async broadcastTransaction(
         chainId: number,
         signedTx: string,
@@ -326,9 +373,7 @@ export class RpcPoolManager {
         this.#assertOpen();
         const network = this.#network(chainId);
         const maxCount = options.maxCount ?? 3;
-        if (!Number.isSafeInteger(maxCount) || maxCount <= 0) {
-            throw new RangeError("maxCount must be a positive safe integer");
-        }
+        assertMaxCount(maxCount);
         const timeoutMs = options.timeoutMs ?? this.#operationTimeoutMs;
         assertOperationTimeout(timeoutMs);
         options.signal?.throwIfAborted();
@@ -341,33 +386,25 @@ export class RpcPoolManager {
             throw new TypeError("signedTx chain ID must match the requested network");
         }
         const deadlineMs = this.#runtime.monotonicNow() + timeoutMs;
-        const cancellation = this.#operationCancellation(options, chainId, timeoutMs, deadlineMs);
+        const cancellation = this.#operationCancellation(options, { chainId, deadlineMs, timeoutMs });
         const operationOptions: OperationOptions = { ...options, signal: cancellation.signal };
         let launched = false;
         try {
-            const reservations: EndpointReservation<ManagedEndpoint>[] = [];
-            const excluded = new Set<ManagedEndpoint>();
-            for (;;) {
-                operationOptions.signal.throwIfAborted();
-                for (let index = 0; index < maxCount; index += 1) {
-                    const reservation = reserveEndpoint(network, this.#runtime.monotonicNow(), "once", false, excluded);
-                    if (reservation === null) break;
-                    reservations.push(reservation);
-                    excluded.add(reservation.endpoint);
-                }
-                if (reservations.length > 0) break;
-                await this.#waitForEndpoint(network, operationOptions);
-            }
             const failures: RpcBroadcastFailure[] = [];
-            const branches = reservations.map((reservation, index) => this.#broadcastBranch(
+            const branches = await this.#launchOnDistinctEndpoints(
                 network,
-                reservation,
-                signedTx,
-                hash,
+                maxCount,
                 operationOptions,
-                deadlineMs,
-                (failure) => { failures[index] = failure; },
-            ));
+                (reservation, index) => this.#broadcastBranch(
+                    network,
+                    reservation,
+                    signedTx,
+                    hash,
+                    operationOptions,
+                    deadlineMs,
+                    (failure) => { failures[index] = failure; },
+                ),
+            );
             launched = true;
             void Promise.allSettled(branches).then(() => { cancellation.dispose(); });
             try {
@@ -443,7 +480,7 @@ export class RpcPoolManager {
         assertOperationTimeout(timeoutMs);
         options.signal?.throwIfAborted();
         const deadlineMs = this.#runtime.monotonicNow() + timeoutMs;
-        const cancellation = this.#operationCancellation(options, chainId, timeoutMs, deadlineMs);
+        const cancellation = this.#operationCancellation(options, { chainId, deadlineMs, timeoutMs });
         const operationOptions: OperationOptions = { ...options, signal: cancellation.signal };
 
         try {
@@ -499,6 +536,57 @@ export class RpcPoolManager {
                 previousFailure = { category: decision.category, endpoint };
                 primaryAttempt = false;
             }
+        }
+    }
+
+    async #launchOnDistinctEndpoints<Branch>(
+        network: NetworkState<ManagedEndpoint>,
+        maxCount: number,
+        options: OperationOptions,
+        launch: (reservation: EndpointReservation<ManagedEndpoint>, index: number) => Branch,
+    ): Promise<readonly Branch[]> {
+        const reservations: EndpointReservation<ManagedEndpoint>[] = [];
+        const excluded = new Set<ManagedEndpoint>();
+        for (;;) {
+            options.signal.throwIfAborted();
+            while (reservations.length < maxCount) {
+                const reservation = reserveEndpoint(network, this.#runtime.monotonicNow(), "once", false, excluded);
+                if (reservation === null) break;
+                reservations.push(reservation);
+                excluded.add(reservation.endpoint);
+            }
+            if (reservations.length > 0) return reservations.map(launch);
+            await this.#waitForEndpoint(network, options);
+        }
+    }
+
+    async #executeBranch<Result>(
+        network: NetworkState<ManagedEndpoint>,
+        reservation: EndpointReservation<ManagedEndpoint>,
+        callback: (provider: JsonRpcProvider) => Promise<Result>,
+        options: OperationOptions,
+    ): Promise<RpcEndpointResult<Result>> {
+        const endpoint = reservation.endpoint;
+        const { endpointNumber, hostname } = endpoint;
+        let callbackStarted = false;
+        try {
+            const value = await runEndpointReservation(network, reservation, async () =>
+                await endpoint.provider.runWithDeadline(deadlineEnforcedBySignalMs, async () => {
+                    await endpoint.verifier.verify();
+                    options.signal.throwIfAborted();
+                    callbackStarted = true;
+                    return await raceWithAbort(() => callback(endpoint.provider), options.signal);
+                }, options.signal, () => isEndpointReservationCurrent(reservation)));
+            this.#emitRecovery(reservation.requiresProbe, endpoint);
+            return Object.freeze({ endpointNumber, hostname, status: "fulfilled", value });
+        } catch (error: unknown) {
+            if (options.signal.aborted) {
+                const reason: unknown = options.signal.reason;
+                return Object.freeze({ endpointNumber, hostname, status: "rejected", reason });
+            }
+            this.#handleFailure(reservation, error, callbackStarted, "once");
+            notifyNetworkStateChanged(network);
+            return Object.freeze({ endpointNumber, hostname, status: "rejected", reason: error });
         }
     }
 
@@ -627,17 +715,13 @@ export class RpcPoolManager {
 
     #operationCancellation(
         options: RpcExecutionOptions,
-        chainId: number,
-        timeoutMs: number,
-        deadlineMs: number,
+        deadline?: OperationDeadline,
     ): OperationCancellation {
         const closeSignal = this.#closeController.signal;
         return new OperationCancellation(
             this.#runtime,
-            chainId,
-            timeoutMs,
-            deadlineMs,
             options.signal === undefined ? [closeSignal] : [options.signal, closeSignal],
+            deadline,
         );
     }
 

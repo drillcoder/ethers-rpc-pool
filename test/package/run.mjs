@@ -101,10 +101,13 @@ await writeJson(path.join(projectRoot, "tsconfig.json"), {
     include: ["*.ts"],
 });
 await writeFile(path.join(projectRoot, "index.ts"), `
+import type { JsonRpcProvider } from "ethers";
 import { RpcPoolManager } from "${packageName}";
 import type {
     RpcBroadcastOptions,
     RpcBroadcastFailure,
+    RpcEachExecutionOptions,
+    RpcEndpointResult,
     RpcExecutionOptions,
     RpcPoolLoggerEvent,
     RpcPoolManagerConfig,
@@ -132,7 +135,13 @@ const send: (
 ) => Promise<string> = manager.broadcastTransaction.bind(manager);
 const once: Promise<number> = manager.executeOnce(1, async (provider) => await provider.getBlockNumber());
 const retry: Promise<number> = manager.executeWithRetry(1, async (provider) => await provider.getBlockNumber());
+const each: (
+    chainId: number,
+    callback: (provider: JsonRpcProvider) => Promise<number>,
+    options?: RpcEachExecutionOptions
+) => Promise<readonly RpcEndpointResult<number>[]> = manager.executeOnEach.bind(manager);
 void send;
+void each;
 void once.catch(() => undefined);
 void retry.catch(() => undefined);
 await manager.close();
@@ -140,6 +149,10 @@ await manager.close();
 const broadcastExample = readmeExamples[0].find(({ code }) => code.includes("broadcastTransaction("));
 assert(broadcastExample !== undefined);
 await writeFile(path.join(projectRoot, "broadcast-example.ts"), broadcastExample.code);
+const eachExamples = readmeExamples.map((examples) => examples.find(({ code }) => code.includes("executeOnEach(")));
+assert(eachExamples[0] !== undefined);
+assert.equal(eachExamples[0].code, eachExamples[1]?.code);
+await writeFile(path.join(projectRoot, "each-example.ts"), eachExamples[0].code);
 const readmeServer = createReadmeRpcServer();
 readmeServer.listen(0, "127.0.0.1");
 await once(readmeServer, "listening");
@@ -180,6 +193,9 @@ try {
         chainId: 1, gasLimit: 21_000, nonce: 0, gasPrice: 1,
     });
     assert.equal(await broadcastPool.broadcastTransaction(1, signed, { maxCount: 1 }), Transaction.from(signed).hash);
+    assert.deepEqual(await broadcastPool.executeOnEach(1, async (provider) => await provider.getBlockNumber()), [
+        { endpointNumber: 1, hostname: "127.0.0.1", status: "fulfilled", value: 42 },
+    ]);
 } finally {
     await broadcastPool.close();
     await new Promise((resolve, reject) => broadcastServer.close((error) => {

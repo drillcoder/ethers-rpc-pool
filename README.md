@@ -175,6 +175,53 @@ The returned hash is computed locally and confirms the first matching RPC reply 
 
 If no branch confirms acceptance, `RpcBroadcastError` contains `chainId`, the local `hash`, and readonly `failures` in endpoint selection order. Each failure has `endpointNumber`, the original `error`, and `outcome`: `not-sent` (failed before sending), `rejected` (explicit JSON-RPC refusal), or `unknown` (delivery may have happened, but the response was lost or invalid). An error with `unknown` does not prove the transaction is absent from the network. Unknown networks, no eligible endpoints, closure, operation timeout and cancellation preserve their existing error types or signal reason.
 
+## Running on each endpoint
+
+`executeOnEach(chainId, callback, options?)` runs the callback once on each of several different endpoints and returns
+every outcome. Use it to compare RPC answers, for example to find the highest block:
+
+```ts
+import { RpcPoolManager } from "@drillcoder/ethers-rpc-pool";
+
+const pool = new RpcPoolManager({
+    networks: [{ chainId: 1, rpcUrls: ["https://first.example", "https://second.example"] }],
+    operationTimeoutMs: 10_000,
+    requestTimeoutMs: 3_000,
+});
+const results = await pool.executeOnEach(
+    1,
+    async (provider) => await provider.getBlockNumber(),
+    { timeoutMs: 2_000 },
+);
+const heights = results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
+const highestBlock = heights.length === 0 ? null : Math.max(...heights);
+console.log(highestBlock);
+
+for (const result of results) {
+    if (result.status === "rejected") {
+        console.warn(result.endpointNumber, result.hostname, result.reason);
+    }
+}
+await pool.close();
+```
+
+The result is a frozen array ordered by `endpointNumber`, with one entry per launched endpoint. Each entry has
+`endpointNumber`, `hostname`, and `status`: `"fulfilled"` with `value`, or `"rejected"` with the original error in
+`reason`. The library does not aggregate values or require a success: the array may contain only rejected entries.
+
+By default every endpoint that is ready now is used; `maxCount` accepts any positive safe integer and limits the number.
+Cooling endpoints are skipped when at least one is ready. If none is ready, the call waits within its budget. A failed
+branch is never retried or replaced, but its error updates endpoint health as in `executeOnce()`.
+
+Each call sends requests to all selected RPCs and consumes quota on every one of them; set `maxCount` to limit this. The
+method is intended for reads: a callback that writes runs on every endpoint. To submit a transaction, use
+`broadcastTransaction()`.
+
+`timeoutMs ?? operationTimeoutMs` is a collection window. Once branches have started, the deadline does not reject the
+call: unfinished requests are aborted, their entries become `rejected` with `OperationTimeoutError`, and their endpoints
+are not cooled. The call returns earlier when all branches finish. It rejects with `OperationTimeoutError` only if the
+budget expires before any branch starts. Aborting `signal` rejects the whole call with the signal reason, and `close()`
+rejects it with `RpcPoolClosedError`; neither returns a partial result.
 
 ## Provider lifetime and listeners
 
@@ -229,7 +276,7 @@ Exact ties use round-robin order. Cooling, excluded, and occupied probe endpoint
 Every twentieth primary `executeWithRetry()` reservation is an exploration opportunity. When a free eligible
 alternative exists, the pool chooses the endpoint that has gone longest without a reservation. Otherwise it uses the
 normal winner and consumes that exploration position. Retries, cooldown waits, initial measurements, and
-`executeOnce()` do not advance this counter.
+`executeOnce()` and `executeOnEach()` do not advance this counter.
 
 Exploration uses the caller's real operation. It does not create background timers, additional callbacks, or duplicate
 HTTP requests. Selection is a routing heuristic and does not guarantee a particular latency, block freshness, or
@@ -237,7 +284,7 @@ transaction inclusion time.
 
 ## Cancellation and errors
 
-Both execution methods accept an `AbortSignal`:
+All execution methods accept an `AbortSignal`:
 
 ```ts
 const controller = new AbortController();
@@ -255,7 +302,8 @@ The package exports these error classes:
 
 - `UnknownNetworkError` — the requested chain ID is not configured.
 - `NoUsableRpcEndpointError` — every endpoint for the network is permanently excluded.
-- `OperationTimeoutError` — the total operation deadline expired.
+- `OperationTimeoutError` — the total operation deadline expired. In `executeOnEach()` it is also the `reason` of
+  endpoints that did not answer in time.
 - `RpcPoolClosedError` — an operation was started after the manager closed.
 - `RpcEndpointDataError` — application code rejected structurally valid but unusable endpoint data.
 

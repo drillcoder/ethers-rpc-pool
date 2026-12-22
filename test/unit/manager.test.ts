@@ -2417,4 +2417,69 @@ describe("long-lived signal cleanup", () => {
         expect(listenerCounts()).toEqual([0, 0]);
         await manager.close();
     });
+
+    it.each(["complete", "partial", "abort"] as const)("leaves nothing after executeOnEach %s", async (outcome) => {
+        vi.useFakeTimers();
+        stubBroadcastFetch(() => Promise.reject(new Error("unexpected request")));
+        const any = vi.spyOn(AbortSignal, "any");
+        const { controller, listenerCounts, manager } = trackSignals(["https://rpc0.example", "https://rpc1.example"]);
+        const pending = deferred<string>();
+        let started = 0;
+        const settled = manager.executeOnEach(1, () => {
+            started += 1;
+            return started === 1 ? Promise.resolve("fast") : pending.promise;
+        }, { signal: controller.signal }).catch((error: unknown) => error);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(listenerCounts()).toEqual([1, 1]);
+
+        const reason = new Error("cancelled");
+        if (outcome === "complete") pending.resolve("slow");
+        if (outcome === "partial") await vi.advanceTimersByTimeAsync(100);
+        if (outcome === "abort") controller.abort(reason);
+        const result = await settled;
+
+        if (outcome === "abort") expect(result).toBe(reason);
+        else expect(result).toMatchObject([
+            { status: "fulfilled" },
+            { status: outcome === "complete" ? "fulfilled" : "rejected" },
+        ]);
+        expect(listenerCounts()).toEqual([0, 0]);
+        expect(any).not.toHaveBeenCalled();
+        expect(vi.getTimerCount()).toBe(0);
+        await manager.close();
+    });
+
+    it("leaves nothing when executeOnEach times out before any branch", async () => {
+        vi.useFakeTimers();
+        vi.spyOn(Math, "random").mockReturnValue(0);
+        stubBroadcastFetch(() => Promise.reject(new Error("unexpected request")));
+        const { controller, listenerCounts, manager } = trackSignals();
+        await manager.executeOnEach(1, () => Promise.reject(new RpcEndpointDataError()));
+        const operation = manager.executeOnEach(1, () => Promise.resolve(), { signal: controller.signal });
+        const rejection = expect(operation).rejects.toBeInstanceOf(OperationTimeoutError);
+        expect(listenerCounts()).toEqual([1, 1]);
+        await vi.advanceTimersByTimeAsync(100);
+        await rejection;
+
+        expect(listenerCounts()).toEqual([0, 0]);
+        expect(vi.getTimerCount()).toBe(0);
+        await manager.close();
+    });
+
+    it("preserves the consumer reason of executeOnEach when its listener closes the pool", async () => {
+        vi.useFakeTimers();
+        stubBroadcastFetch(() => Promise.reject(new Error("unexpected request")));
+        const { controller, listenerCounts, manager } = trackSignals();
+        const reason = new Error("shutdown");
+        controller.signal.addEventListener("abort", () => { void manager.close(); }, { once: true });
+        const operation = manager.executeOnEach(1, () => new Promise<never>(() => undefined), {
+            signal: controller.signal,
+        });
+        const rejection = expect(operation).rejects.toBe(reason);
+        await vi.advanceTimersByTimeAsync(0);
+        controller.abort(reason);
+        await rejection;
+
+        expect(listenerCounts()).toEqual([0, 0]);
+    });
 });

@@ -175,6 +175,55 @@ Default `maxCount` — `3`; допустим любой положительны
 
 Если ни одна ветка не подтвердила принятие, `RpcBroadcastError` содержит `chainId`, локальный `hash` и readonly `failures` в порядке выбора endpoint. В каждой записи есть `endpointNumber`, исходная `error` и `outcome`: `not-sent` (сбой до отправки), `rejected` (явный JSON-RPC отказ) или `unknown` (доставка могла состояться, но ответ потерян или некорректен). `unknown` не доказывает отсутствие tx в сети. Неизвестная сеть, отсутствие пригодных endpoint, закрытие, общий timeout и отмена сохраняют прежние типы ошибок или исходную причину сигнала.
 
+## Выполнение на каждом endpoint
+
+`executeOnEach(chainId, callback, options?)` запускает callback по одному разу на каждом из нескольких разных endpoint
+и возвращает результаты всех запусков. Метод подходит для сравнения ответов RPC, например для поиска максимальной
+высоты блока:
+
+```ts
+import { RpcPoolManager } from "@drillcoder/ethers-rpc-pool";
+
+const pool = new RpcPoolManager({
+    networks: [{ chainId: 1, rpcUrls: ["https://first.example", "https://second.example"] }],
+    operationTimeoutMs: 10_000,
+    requestTimeoutMs: 3_000,
+});
+const results = await pool.executeOnEach(
+    1,
+    async (provider) => await provider.getBlockNumber(),
+    { timeoutMs: 2_000 },
+);
+const heights = results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
+const highestBlock = heights.length === 0 ? null : Math.max(...heights);
+console.log(highestBlock);
+
+for (const result of results) {
+    if (result.status === "rejected") {
+        console.warn(result.endpointNumber, result.hostname, result.reason);
+    }
+}
+await pool.close();
+```
+
+Результат — замороженный массив, упорядоченный по `endpointNumber`, с одной записью на каждый запущенный endpoint. В
+записи есть `endpointNumber`, `hostname` и `status`: `"fulfilled"` со значением `value` или `"rejected"` с исходной
+ошибкой в `reason`. Библиотека не агрегирует значения и не требует успеха: все записи могут быть `rejected`.
+
+По умолчанию используются все готовые сейчас endpoint; `maxCount` принимает любой положительный safe integer и
+ограничивает их число. Если готов хотя бы один endpoint, охлаждённые пропускаются. Если готовых нет, вызов ждёт их в
+пределах бюджета. Неуспешная ветка не повторяется и не заменяется, но её ошибка влияет на здоровье endpoint так же, как
+в `executeOnce()`.
+
+Каждый вызов отправляет запросы на все выбранные RPC и расходует квоту каждого; ограничить расход можно через
+`maxCount`. Метод предназначен для чтения: записывающий callback выполнится на каждом endpoint. Для отправки транзакции
+используйте `broadcastTransaction()`.
+
+`timeoutMs ?? operationTimeoutMs` задаёт окно сбора. После запуска веток deadline не отклоняет вызов: незавершённые
+запросы прерываются, их записи получают `rejected` с `OperationTimeoutError`, а endpoint не охлаждаются. Если все ветки
+завершились раньше, вызов возвращается сразу. `OperationTimeoutError` отклоняет вызов, только если бюджет истёк до
+запуска первой ветки. Отмена `signal` отклоняет весь вызов причиной сигнала, а `close()` — `RpcPoolClosedError`;
+частичный результат в этих случаях не возвращается.
 
 ## Время жизни provider и listeners
 
@@ -228,8 +277,8 @@ latencyEwmaMs × (activeGroups + 1)
 
 Каждое двадцатое первичное резервирование `executeWithRetry()` является исследующим. При наличии свободной пригодной
 альтернативы выбирается endpoint, который дольше всего не резервировался. Иначе применяется обычный победитель, а
-исследующая позиция считается использованной. Retry, ожидание cooldown, начальные измерения и `executeOnce()` не
-сдвигают этот счётчик.
+исследующая позиция считается использованной. Retry, ожидание cooldown, начальные измерения, `executeOnce()` и
+`executeOnEach()` не сдвигают этот счётчик.
 
 Для исследования используется реальная операция вызывающей стороны. Дополнительные callback, HTTP-запросы и фоновые
 таймеры не создаются. Алгоритм выбора является эвристикой и не гарантирует конкретную latency, свежесть блока или
@@ -237,7 +286,7 @@ latencyEwmaMs × (activeGroups + 1)
 
 ## Отмена и ошибки
 
-Оба метода выполнения принимают `AbortSignal`:
+Все методы выполнения принимают `AbortSignal`:
 
 ```ts
 const controller = new AbortController();
@@ -255,7 +304,8 @@ await operation;
 
 - `UnknownNetworkError` — запрошенный chain ID не настроен.
 - `NoUsableRpcEndpointError` — все endpoint сети навсегда исключены.
-- `OperationTimeoutError` — истёк общий deadline операции.
+- `OperationTimeoutError` — истёк общий deadline операции. В `executeOnEach()` это также `reason` endpoint, не
+  ответивших вовремя.
 - `RpcPoolClosedError` — операция запущена после закрытия менеджера.
 - `RpcEndpointDataError` — код приложения отверг структурно корректные, но непригодные данные endpoint.
 

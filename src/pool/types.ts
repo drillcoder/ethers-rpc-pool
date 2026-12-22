@@ -20,3 +20,24 @@ export interface RpcExecutionOptions {
 export interface RpcBroadcastOptions extends RpcExecutionOptions {
     readonly maxCount?: number;
 }
+
+export interface RpcEachExecutionOptions extends RpcExecutionOptions {
+    readonly maxCount?: number;
+}
+
+interface RpcEndpointIdentity {
+    readonly endpointNumber: number;
+    readonly hostname: string;
+}
+
+interface RpcEndpointFulfilledResult<Result> extends RpcEndpointIdentity {
+    readonly status: "fulfilled";
+    readonly value: Result;
+}
+
+interface RpcEndpointRejectedResult extends RpcEndpointIdentity {
+    readonly status: "rejected";
+    readonly reason: unknown;
+}
+
+export type RpcEndpointResult<Result> = RpcEndpointFulfilledResult<Result> | RpcEndpointRejectedResult;

@@ -3,7 +3,9 @@ import type {
     RpcBroadcastOptions,
     RpcBroadcastFailure,
     RpcCooldownLoggerEvent,
+    RpcEachExecutionOptions,
     RpcEndpointExcludedReason,
+    RpcEndpointResult,
     RpcEndpointSnapshot,
     RpcEndpointStatus,
     RpcErrorCategory,
@@ -42,7 +44,9 @@ type TypeOnlyExportName =
     | "RpcBroadcastOptions"
     | "RpcBroadcastFailure"
     | "RpcCooldownLoggerEvent"
+    | "RpcEachExecutionOptions"
     | "RpcEndpointExcludedReason"
+    | "RpcEndpointResult"
     | "RpcEndpointSnapshot"
     | "RpcEndpointStatus"
     | "RpcErrorCategory"
@@ -63,7 +67,9 @@ export type PublicTypeImports = [
     RpcBroadcastOptions,
     RpcBroadcastFailure,
     RpcCooldownLoggerEvent,
+    RpcEachExecutionOptions,
     RpcEndpointExcludedReason,
+    RpcEndpointResult<number>,
     RpcEndpointSnapshot,
     RpcEndpointStatus,
     RpcErrorCategory,
@@ -91,4 +97,22 @@ export type TypeOnlyExportsHaveNoRuntimeValues = Expect<
 
 export type BroadcastReturnsHash = Expect<
     Equal<ReturnType<publicApi.RpcPoolManager["broadcastTransaction"]>, Promise<string>>
+>;
+
+type ExecuteOnEach = publicApi.RpcPoolManager["executeOnEach"];
+
+export type ExecuteOnEachReturnsEndpointResults = Expect<
+    Equal<ReturnType<ExecuteOnEach>, Promise<readonly RpcEndpointResult<unknown>[]>>
+>;
+
+export type ExecuteOnEachAcceptsEachOptions = Expect<
+    Equal<Parameters<ExecuteOnEach>[2], RpcEachExecutionOptions | undefined>
+>;
+
+export type FulfilledResultHasTypedValue = Expect<
+    Equal<Extract<RpcEndpointResult<number>, { status: "fulfilled" }>["value"], number>
+>;
+
+export type RejectedResultHasUnknownReason = Expect<
+    Equal<unknown, Extract<RpcEndpointResult<number>, { status: "rejected" }>["reason"]>
 >;
