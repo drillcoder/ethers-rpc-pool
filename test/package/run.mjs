@@ -33,7 +33,7 @@ const stdout = execFileSync("npm", ["pack", "--json", "--pack-destination", temp
     encoding: "utf8",
     env: npmEnvironment,
 });
-const packResults = JSON.parse(stdout);
+const packResults = Object.values(JSON.parse(stdout));
 assert.equal(packResults.length, 1);
 const packResult = packResults[0];
 const files = packResult.files.map(({ path: filePath }) => filePath).sort();
